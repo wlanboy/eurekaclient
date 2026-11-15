@@ -65,7 +65,7 @@ uv run client_with_metrics.py
 ```bash
 docker build -t eurekaclient:latest .
 
-docker build -t eurekaclientweb:latest . -f DockerfileWeb
+docker build -t eurekaclientweb:latest . -f Dockerfile.Web
 ```
 
 ## Docker run local
