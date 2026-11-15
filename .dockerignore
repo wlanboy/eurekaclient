@@ -1,0 +1,24 @@
+.git/
+.github/
+.venv/
+**/__pycache__/
+*.py[oc]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+tests/
+*-chart/
+.env
+Dockerfile*
+.dockerignore
+.vscode/
+.idea/
+
+# Projektspezifisch: nicht Teil der Images
+logs/
+accesslogs/
+screenshots/
+example/
+eurekaclientjava/
+README.md
+LICENSE
