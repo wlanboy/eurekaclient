@@ -95,6 +95,12 @@ main {
   border: 1px solid #ccc;
 }
 
+.client-form .checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .client-form button {
   grid-column: span 2;
   background-color: var(--accent);

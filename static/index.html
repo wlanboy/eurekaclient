@@ -24,13 +24,18 @@
     <section class="add-client-section">
       <h2>Neuen Client hinzufügen</h2>
       <form id="add-form" class="client-form">
-        <input name="serviceName" placeholder="Service Name" required />
-        <input name="healthEndpointPath" placeholder="/actuator/health" required />
-        <input name="infoEndpointPath" placeholder="/actuator/info" required />
-        <input name="httpPort" placeholder="HTTP Port" type="number" required />
-        <input name="securePort" placeholder="Secure Port" type="number" required />
+        <input name="serviceName" placeholder="Service Name" required
+               pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" title="Buchstaben, Ziffern, - und _ (max. 64 Zeichen)" />
+        <input name="healthEndpointPath" placeholder="/actuator/health" required pattern="/\S*" />
+        <input name="infoEndpointPath" placeholder="/actuator/info" required pattern="/\S*" />
+        <input name="httpPort" placeholder="HTTP Port" type="number" min="1" max="65535" required />
+        <input name="securePort" placeholder="Secure Port" type="number" min="1" max="65535" required />
         <input name="hostName" placeholder="Host Name" required />
         <input name="dataCenterInfoName" placeholder="Data Center Name" required />
+        <label class="checkbox">
+          <input name="sslPreferred" type="checkbox" />
+          <span>HTTPS bevorzugen (sslPreferred)</span>
+        </label>
         <button type="submit">➕ Hinzufügen</button>
       </form>
     </section>
