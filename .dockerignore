@@ -22,3 +22,9 @@ example/
 eurekaclientjava/
 README.md
 LICENSE
+
+# Laufzeit-Konfiguration wird gemountet, nie ins Image
+services.json
+eureka_server.json
+.env*
+*.db

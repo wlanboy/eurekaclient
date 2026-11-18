@@ -1,7 +1,7 @@
 [project]
 name = "eurekaclient"
 version = "0.1.0"
-description = "Add your description here"
+description = "Eureka-Clients für Python: CLI-Client und Web-UI zur Registrierung von Services"
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
