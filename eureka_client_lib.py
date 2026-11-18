@@ -9,7 +9,36 @@ from typing import Any
 
 import requests
 
-EUREKA_SERVER_URL = os.getenv("EUREKA_SERVER_URL", "http://localhost:8761/eureka/apps/")
+DEFAULT_EUREKA_SERVER_URL = "http://localhost:8761/eureka/apps/"
+
+# (Connect, Read) in Sekunden. Ohne Timeout kann ein Request unbegrenzt hängen,
+# dann reagiert der Client-Thread auch nicht mehr auf das Stopp-Signal.
+REQUEST_TIMEOUT = (3.05, 10.0)
+
+# Obergrenze für die Wartezeit zwischen zwei Registrierungs- oder Heartbeat-Runden
+MAX_BACKOFF_SECS = 60
+
+
+def normalize_server_url(url: str) -> str:
+    """Bringt eine Eureka-URL auf die Form '<basis>/eureka/apps/'.
+
+    Akzeptiert werden sowohl 'http://host:8761/eureka' als auch 'http://host:8761/eureka/apps/'.
+    """
+    url = url.strip().rstrip("/")
+    if not url.endswith("/apps"):
+        url += "/apps"
+    return url + "/"
+
+
+def parse_server_urls(value: str | None) -> list[str]:
+    """Liest eine kommagetrennte Liste von Eureka-URLs."""
+    if not value:
+        return []
+    return [normalize_server_url(u) for u in value.split(",") if u.strip()]
+
+
+EUREKA_SERVER_URLS: list[str] = parse_server_urls(os.getenv("EUREKA_SERVER_URL")) or [DEFAULT_EUREKA_SERVER_URL]
+
 
 class MetricsStore:
     def __init__(self) -> None:
@@ -30,6 +59,10 @@ class MetricsStore:
         with self._lock:
             self.service_registered_status[service_name] = status
 
+    def remove_service(self, service_name: str) -> None:
+        with self._lock:
+            self.service_registered_status.pop(service_name, None)
+
     def get_metrics_data(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -46,30 +79,79 @@ def get_ip_address(hostname: str) -> str:
         print(f"Warnung: IP-Adresse für Hostname '{hostname}' konnte nicht ermittelt werden. Verwende '127.0.0.1'.")
         return "127.0.0.1"
 
-def register_instance(service_data: dict[str, Any], metrics_store: MetricsStore, logger: logging.Logger | None = None) -> bool:
+
+def _instance_id(service_data: dict[str, Any]) -> str:
+    return f"{service_data['hostName']}:{service_data['serviceName'].upper()}:{service_data['httpPort']}"
+
+
+def eureka_request(
+    method: str,
+    path: str,
+    servers: list[str] | None = None,
+    logger: logging.Logger | None = None,
+    **kwargs: Any,
+) -> requests.Response:
+    """Schickt einen Request an den ersten erreichbaren Eureka-Server.
+
+    Bei Verbindungsfehlern, Timeouts und 5xx-Antworten wird der nächste Server versucht.
+    Antworten alle Server mit 5xx, kommt die letzte Antwort zurück. Ist keiner erreichbar,
+    wird die letzte Exception geworfen.
+    """
+    servers = servers or EUREKA_SERVER_URLS
+    send = getattr(requests, method.lower())
+    last_response: requests.Response | None = None
+    last_error: requests.exceptions.RequestException | None = None
+
+    for base_url in servers:
+        url = f"{base_url}{path}"
+        try:
+            response = send(url, timeout=REQUEST_TIMEOUT, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            if logger:
+                logger.warning(f"Eureka-Server {base_url} nicht erreichbar: {e}")
+            last_error = e
+            continue
+        if response.status_code >= 500 and len(servers) > 1:
+            if logger:
+                logger.warning(f"Eureka-Server {base_url} antwortet mit {response.status_code}, versuche nächsten.")
+            last_response = response
+            continue
+        return response
+
+    if last_response is not None:
+        return last_response
+    if last_error is not None:
+        raise last_error
+    raise requests.exceptions.ConnectionError("Keine Eureka-Server konfiguriert")
+
+
+def register_instance(
+    service_data: dict[str, Any],
+    metrics_store: MetricsStore,
+    logger: logging.Logger | None = None,
+    servers: list[str] | None = None,
+) -> bool:
     service_name = service_data["serviceName"].upper()
     host_name = service_data["hostName"]
     http_port = service_data["httpPort"]
-    instance_id = f"{host_name}:{service_name}:{http_port}"
-    app_url = f"{EUREKA_SERVER_URL}{service_name}"
+    instance_id = _instance_id(service_data)
 
     ip_address = get_ip_address(host_name)
     secure_port = service_data.get("securePort", 443)
     data_center_info_name = service_data.get("dataCenterInfoName", "MyOwn")
 
-    # Neues Feld sslPreferred aus services.json
     ssl_preferred = service_data.get("sslPreferred", False)
 
     if ssl_preferred:
         secure_port_enabled = "true"
         port_enabled = "false"
         scheme = "https"
-        active_port = service_data.get("securePort", secure_port)
+        active_port = secure_port
     else:
         secure_port_enabled = "false"
         port_enabled = "true"
         scheme = "http"
-        active_port = service_data.get("httpPort", http_port)
+        active_port = http_port
 
     instance_element = ET.Element("instance")
     ET.SubElement(instance_element, "instanceId").text = instance_id
@@ -98,7 +180,7 @@ def register_instance(service_data: dict[str, Any], metrics_store: MetricsStore,
     xml_payload = ET.tostring(instance_element, encoding='utf-8', xml_declaration=True).decode('utf-8')
 
     if logger:
-        logger.info(f"Versuche Registrierung bei {app_url} mit IP: {ip_address}, active_port: {active_port}, DataCenter: {data_center_info_name}, SSL: {ssl_preferred}")
+        logger.info(f"Versuche Registrierung von {service_name} mit IP: {ip_address}, active_port: {active_port}, DataCenter: {data_center_info_name}, SSL: {ssl_preferred}")
         logger.debug(f"XML-Payload:\n{xml_payload}")
 
     headers = {
@@ -107,48 +189,48 @@ def register_instance(service_data: dict[str, Any], metrics_store: MetricsStore,
     }
 
     try:
-        response = requests.post(app_url, data=xml_payload, headers=headers)
+        response = eureka_request("POST", service_name, servers, logger, data=xml_payload, headers=headers)
         if response.status_code == 204:
             if logger:
                 logger.info("Erfolgreich bei Eureka registriert.")
             metrics_store.increment_successful_registrations()
             metrics_store.set_service_registered_status(service_name, 1)
             return True
-        else:
-            if logger:
-                logger.error(f"Fehler bei der Registrierung ({response.status_code}): {response.text}")
-            metrics_store.increment_registration_errors()
-            metrics_store.set_service_registered_status(service_name, 0)
-            return False
-    except requests.exceptions.ConnectionError as e:
+        if logger:
+            logger.error(f"Fehler bei der Registrierung ({response.status_code}): {response.text}")
+    except requests.exceptions.RequestException as e:
         if logger:
             logger.error(f"Verbindungsfehler bei Registrierung: {e}")
-        metrics_store.increment_registration_errors()
-        metrics_store.set_service_registered_status(service_name, 0)
-        return False
     except Exception:
         if logger:
             logger.exception("Unerwarteter Fehler bei Registrierung")
-        metrics_store.increment_registration_errors()
-        metrics_store.set_service_registered_status(service_name, 0)
-        return False
 
-def send_heartbeat(service_data: dict[str, Any], metrics_store: MetricsStore, logger: logging.Logger | None = None, max_retries: int = 3) -> bool:
+    metrics_store.increment_registration_errors()
+    metrics_store.set_service_registered_status(service_name, 0)
+    return False
+
+
+def send_heartbeat(
+    service_data: dict[str, Any],
+    metrics_store: MetricsStore,
+    logger: logging.Logger | None = None,
+    max_retries: int = 3,
+    servers: list[str] | None = None,
+    stop_event: threading.Event | None = None,
+) -> bool:
     """
     Sendet einen Heartbeat an Eureka mit Retry-Mechanismus.
     Bei 404 wird eine Neu-Registrierung durchgeführt.
+    Ist stop_event gesetzt, bricht die Wartezeit zwischen den Versuchen sofort ab.
     """
     service_name = service_data["serviceName"].upper()
-    host_name = service_data["hostName"]
-    http_port = service_data["httpPort"]
-    instance_id = f"{host_name}:{service_name}:{http_port}"
-    heartbeat_url = f"{EUREKA_SERVER_URL}{service_name}/{instance_id}"
+    path = f"{service_name}/{_instance_id(service_data)}"
 
     attempt = 0
     while attempt < max_retries:
         attempt += 1
         try:
-            response = requests.put(heartbeat_url)
+            response = eureka_request("PUT", path, servers, logger)
             if response.status_code == 200:
                 if logger:
                     logger.info(f"Heartbeat erfolgreich gesendet (Versuch {attempt}).")
@@ -156,115 +238,126 @@ def send_heartbeat(service_data: dict[str, Any], metrics_store: MetricsStore, lo
             elif response.status_code == 404:
                 if logger:
                     logger.warning("Heartbeat 404 – Instanz nicht gefunden. Starte Neu-Registrierung.")
-                # Neu-Registrierung durchführen
-                if register_instance(service_data, metrics_store, logger=logger):
+                if register_instance(service_data, metrics_store, logger=logger, servers=servers):
                     if logger:
                         logger.info("Neu-Registrierung erfolgreich. Sende Heartbeat erneut.")
-                    # nach erfolgreicher Registrierung direkt neuen Versuch starten
                     continue
-                else:
-                    if logger:
-                        logger.error("Neu-Registrierung fehlgeschlagen.")
-                    return False
-            else:
                 if logger:
-                    logger.warning(f"Fehler beim Heartbeat ({response.status_code}): {response.text}")
-        except requests.exceptions.ConnectionError as e:
+                    logger.error("Neu-Registrierung fehlgeschlagen.")
+                return False
+            elif logger:
+                logger.warning(f"Fehler beim Heartbeat ({response.status_code}): {response.text}")
+        except requests.exceptions.RequestException as e:
             if logger:
                 logger.error(f"Verbindungsfehler beim Heartbeat: {e}")
         except Exception:
             if logger:
                 logger.exception("Unerwarteter Fehler beim Heartbeat")
 
-        # Backoff vor erneutem Versuch
+        if attempt >= max_retries:
+            break
         wait_time = min(2 * attempt, 10)
         if logger:
             logger.info(f"Warte {wait_time}s vor erneutem Heartbeat-Versuch...")
-        time.sleep(wait_time)
+        if stop_event is not None:
+            if stop_event.wait(wait_time):
+                return False
+        else:
+            time.sleep(wait_time)
 
     if logger:
         logger.error("Alle Heartbeat-Versuche fehlgeschlagen.")
+    metrics_store.set_service_registered_status(service_name, 0)
     return False
 
-def deregister_instance(service_data: dict[str, Any], metrics_store: MetricsStore, logger: logging.Logger | None = None) -> None:
+
+def deregister_instance(
+    service_data: dict[str, Any],
+    metrics_store: MetricsStore,
+    logger: logging.Logger | None = None,
+    servers: list[str] | None = None,
+) -> None:
     service_name = service_data["serviceName"].upper()
-    host_name = service_data["hostName"]
-    http_port = service_data["httpPort"]
-    instance_id = f"{host_name}:{service_name}:{http_port}"
-    deregister_url = f"{EUREKA_SERVER_URL}{service_name}/{instance_id}"
+    path = f"{service_name}/{_instance_id(service_data)}"
 
     if logger:
-        logger.info(f"Versuche Deregistrierung von {deregister_url}")
+        logger.info(f"Versuche Deregistrierung von {path}")
 
     try:
-        response = requests.delete(deregister_url)
+        response = eureka_request("DELETE", path, servers, logger)
         if response.status_code == 200:
             if logger:
                 logger.info("Erfolgreich von Eureka deregistriert.")
             metrics_store.set_service_registered_status(service_name, 0)
-        else:
-            if logger:
-                logger.warning(f"Fehler bei Deregistrierung ({response.status_code}): {response.text}")
-    except requests.exceptions.ConnectionError as e:
+        elif logger:
+            logger.warning(f"Fehler bei Deregistrierung ({response.status_code}): {response.text}")
+    except requests.exceptions.RequestException as e:
         if logger:
             logger.error(f"Verbindungsfehler bei Deregistrierung: {e}")
     except Exception:
         if logger:
             logger.exception("Unerwarteter Fehler bei Deregistrierung")
 
-def eureka_lifecycle(service_data: dict[str, Any], metrics_store: MetricsStore, stop_event: threading.Event, logger: logging.Logger | None = None) -> None:
+
+def backoff_secs(attempt: int) -> int:
+    """Wartezeit nach dem n-ten Fehlschlag: 5, 10, 20, 40, 60, 60, ... Sekunden."""
+    return min(5 * 2 ** (attempt - 1), MAX_BACKOFF_SECS)
+
+
+def eureka_lifecycle(
+    service_data: dict[str, Any],
+    metrics_store: MetricsStore,
+    stop_event: threading.Event,
+    logger: logging.Logger | None = None,
+    servers: list[str] | None = None,
+) -> None:
     """
     Verwaltet den Lebenszyklus eines Services bei Eureka.
-    stop_event wird verwendet, um den Thread sauber zu beenden.
+
+    Der Lifecycle gibt nicht auf: Schlagen Registrierung oder Heartbeat fehl, wartet er mit
+    wachsendem Backoff (bis MAX_BACKOFF_SECS) und registriert neu. Er endet nur über stop_event.
+    Danach wird deregistriert, sofern die Registrierung mindestens einmal geklappt hat.
     """
-    lease_renewal_interval = service_data.get("leaseInfo", {}).get("renewalIntervalInSecs", 20)
+    lease_renewal_interval = service_data.get("leaseInfo", {}).get("renewalIntervalInSecs", 30)
 
     if logger:
         logger.info("Starte Lebenszyklus.")
 
-    # --- Registrierung mit Retry ---
-    max_reg_retries = 10
-    reg_attempt = 0
     registered = False
+    ever_registered = False
+    failures = 0
 
-    while reg_attempt < max_reg_retries and not registered and not stop_event.is_set():
-        reg_attempt += 1
-        if logger:
-            logger.info(f"Registrierungsversuch {reg_attempt}/{max_reg_retries}")
-
-        registered = register_instance(service_data, metrics_store, logger=logger)
-        if not registered:
-            wait_time = min(5 * reg_attempt, 30)  # Exponential Backoff bis max. 30s
-            if logger:
-                logger.warning(f"Registrierung fehlgeschlagen, erneuter Versuch in {wait_time}s...")
-            stop_event.wait(wait_time)
-
-    if not registered:
-        if logger:
-            logger.error("Registrierung endgültig fehlgeschlagen. Lifecycle beendet.")
-        return
-
-    if logger:
-        logger.info("Registrierung erfolgreich. Starte Heartbeat-Schleife.")
-
-    # --- Heartbeat-Schleife ---
     while not stop_event.is_set():
-        # send_heartbeat hat bereits einen eingebauten Retry-Mechanismus
-        hb_success = send_heartbeat(service_data, metrics_store=metrics_store, logger=logger, max_retries=3)
+        if registered:
+            ok = send_heartbeat(service_data, metrics_store, logger=logger, max_retries=3,
+                                servers=servers, stop_event=stop_event)
+            if not ok and not stop_event.is_set():
+                registered = False
+                if logger:
+                    logger.error("Heartbeat fehlgeschlagen. Registriere neu, sobald Eureka wieder erreichbar ist.")
+        else:
+            registered = register_instance(service_data, metrics_store, logger=logger, servers=servers)
+            if registered:
+                ever_registered = True
+                if logger:
+                    logger.info("Registrierung erfolgreich. Starte Heartbeat-Schleife.")
 
-        if not hb_success:
+        if registered:
+            failures = 0
+            wait_time = lease_renewal_interval
+        else:
+            failures += 1
+            wait_time = backoff_secs(failures)
             if logger:
-                logger.error("Heartbeat endgültig fehlgeschlagen.")
-            # Bei kritischem Fehler Lifecycle beenden
+                logger.warning(f"Eureka nicht verfügbar ({failures}. Fehlschlag), neuer Versuch in {wait_time}s...")
+
+        if stop_event.wait(timeout=wait_time):
             break
 
-        # Warte bis zum nächsten Heartbeat oder Stop-Signal
-        if stop_event.wait(timeout=lease_renewal_interval):
-            if logger:
-                logger.info("Stopp-Signal empfangen. Beende Heartbeat-Schleife.")
-            break
-
-    # --- Deregistrierung beim Shutdown ---
     if logger:
-        logger.info("Deregistriere Service von Eureka...")
-    deregister_instance(service_data, metrics_store, logger=logger)
+        logger.info("Stopp-Signal empfangen.")
+
+    if ever_registered:
+        if logger:
+            logger.info("Deregistriere Service von Eureka...")
+        deregister_instance(service_data, metrics_store, logger=logger, servers=servers)

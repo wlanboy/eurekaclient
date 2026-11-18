@@ -1,12 +1,20 @@
 import threading
 from unittest.mock import MagicMock, patch
 
+import pytest
 import requests
 
 from eureka_client_lib import (
+    MAX_BACKOFF_SECS,
+    REQUEST_TIMEOUT,
     MetricsStore,
+    backoff_secs,
     deregister_instance,
+    eureka_lifecycle,
+    eureka_request,
     get_ip_address,
+    normalize_server_url,
+    parse_server_urls,
     register_instance,
     send_heartbeat,
 )
@@ -182,3 +190,104 @@ class TestDeregisterInstance:
         mock_resp = MagicMock(status_code=404, text="Not Found")
         with patch("eureka_client_lib.requests.delete", return_value=mock_resp):
             deregister_instance(SERVICE_DATA, store)  # darf keine Exception werfen
+
+
+class TestServerUrls:
+    def test_normalize_adds_apps(self):
+        assert normalize_server_url("http://gmk:8761/eureka") == "http://gmk:8761/eureka/apps/"
+
+    def test_normalize_keeps_apps(self):
+        assert normalize_server_url("http://gmk:8761/eureka/apps/") == "http://gmk:8761/eureka/apps/"
+
+    def test_parse_comma_separated(self):
+        assert parse_server_urls("http://a:8761/eureka, http://b:8761/eureka/apps") == [
+            "http://a:8761/eureka/apps/",
+            "http://b:8761/eureka/apps/",
+        ]
+
+    def test_parse_empty(self):
+        assert parse_server_urls("") == []
+        assert parse_server_urls(None) == []
+
+
+SERVERS = ["http://a/eureka/apps/", "http://b/eureka/apps/"]
+
+
+class TestEurekaRequest:
+    def test_sets_timeout(self):
+        with patch("eureka_client_lib.requests.put", return_value=MagicMock(status_code=200)) as mock_put:
+            eureka_request("PUT", "X/1", SERVERS)
+        assert mock_put.call_args.kwargs["timeout"] == REQUEST_TIMEOUT
+
+    def test_failover_on_connection_error(self):
+        ok = MagicMock(status_code=200)
+        with patch("eureka_client_lib.requests.put",
+                   side_effect=[requests.exceptions.ConnectionError, ok]) as mock_put:
+            response = eureka_request("PUT", "X/1", SERVERS)
+        assert response is ok
+        assert mock_put.call_args_list[1].args[0] == "http://b/eureka/apps/X/1"
+
+    def test_failover_on_timeout(self):
+        ok = MagicMock(status_code=200)
+        with patch("eureka_client_lib.requests.put", side_effect=[requests.exceptions.Timeout, ok]):
+            assert eureka_request("PUT", "X/1", SERVERS) is ok
+
+    def test_failover_on_5xx(self):
+        ok = MagicMock(status_code=200)
+        with patch("eureka_client_lib.requests.put", side_effect=[MagicMock(status_code=503), ok]):
+            assert eureka_request("PUT", "X/1", SERVERS) is ok
+
+    def test_all_unreachable_raises(self):
+        with patch("eureka_client_lib.requests.put", side_effect=requests.exceptions.ConnectionError), \
+             pytest.raises(requests.exceptions.ConnectionError):
+            eureka_request("PUT", "X/1", SERVERS)
+
+    def test_4xx_is_not_failed_over(self):
+        not_found = MagicMock(status_code=404)
+        with patch("eureka_client_lib.requests.put", return_value=not_found) as mock_put:
+            assert eureka_request("PUT", "X/1", SERVERS) is not_found
+        assert mock_put.call_count == 1
+
+
+class TestEurekaLifecycle:
+    def test_keeps_retrying_registration_until_stopped(self):
+        """Früher war nach 10 Versuchen Schluss, jetzt läuft der Lifecycle bis zum Stopp-Signal."""
+        stop_event = threading.Event()
+        calls = []
+
+        def failing_register(*args, **kwargs):
+            calls.append(1)
+            if len(calls) >= 15:
+                stop_event.set()
+            return False
+
+        with patch("eureka_client_lib.register_instance", side_effect=failing_register), \
+             patch("eureka_client_lib.backoff_secs", return_value=0), \
+             patch("eureka_client_lib.deregister_instance") as mock_dereg:
+            eureka_lifecycle(SERVICE_DATA, MetricsStore(), stop_event)
+        assert len(calls) == 15
+        mock_dereg.assert_not_called()
+
+    def test_reregisters_after_heartbeat_failure(self):
+        stop_event = threading.Event()
+        heartbeats = iter([False, True])
+
+        def heartbeat(*args, **kwargs):
+            result = next(heartbeats)
+            if result:
+                stop_event.set()
+            return result
+
+        data = {**SERVICE_DATA, "leaseInfo": {"renewalIntervalInSecs": 0}}
+        with patch("eureka_client_lib.register_instance", return_value=True) as mock_reg, \
+             patch("eureka_client_lib.send_heartbeat", side_effect=heartbeat), \
+             patch("eureka_client_lib.backoff_secs", return_value=0), \
+             patch("eureka_client_lib.deregister_instance") as mock_dereg:
+            eureka_lifecycle(data, MetricsStore(), stop_event)
+        assert mock_reg.call_count == 2
+        mock_dereg.assert_called_once()
+
+    def test_backoff_is_capped(self):
+        assert backoff_secs(1) == 5
+        assert backoff_secs(2) == 10
+        assert backoff_secs(20) == MAX_BACKOFF_SECS

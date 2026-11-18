@@ -10,7 +10,7 @@ from typing import Any
 
 # Importiere die Eureka-Client-Logik und die MetricsStore-Klasse
 from eureka_client_lib import (
-    EUREKA_SERVER_URL,  # Um die URL im Start-Log auszugeben
+    EUREKA_SERVER_URLS,  # Um die URLs im Start-Log auszugeben
     MetricsStore,
     eureka_lifecycle,
 )
@@ -64,7 +64,7 @@ def main():
     signal.signal(signal.SIGINT, graceful_shutdown)
     signal.signal(signal.SIGTERM, graceful_shutdown)
 
-    print(f"Verwende Eureka Server URL: {EUREKA_SERVER_URL}")
+    print(f"Verwende Eureka-Server: {', '.join(EUREKA_SERVER_URLS)}")
     print(f"Dieser Client wird Services aus '{config_file}' verwalten.")
 
     try:
