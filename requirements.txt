@@ -8,31 +8,31 @@ anyio==4.16.0
     # via
     #   fastapi
     #   starlette
-certifi==2026.10.23
+certifi==2026.11.20
     # via requests
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
     # via requests
 click==8.5.1
     # via uvicorn
-fastapi==0.163.2
+fastapi==0.168.5
     # via eurekaclient
 h11==0.16.0
     # via uvicorn
-idna==3.20
+idna==3.22
     # via
     #   anyio
     #   requests
-opentelemetry-api==1.45.2
+opentelemetry-api==1.46.2
     # via fastapi
-pydantic==2.14.3
+pydantic==2.14.4
     # via
     #   eurekaclient
     #   fastapi
-pydantic-core==2.50.4
+pydantic-core==2.50.5
     # via pydantic
 requests==2.34.2
     # via eurekaclient
-starlette==1.10.0
+starlette==1.11.2
     # via fastapi
 typing-extensions==4.16.0
     # via
@@ -45,7 +45,7 @@ typing-inspection==0.4.5
     # via
     #   fastapi
     #   pydantic
-urllib3==2.8.0
+urllib3==2.8.1
     # via requests
-uvicorn==0.54.0
+uvicorn==0.58.0
     # via eurekaclient

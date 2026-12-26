@@ -5,10 +5,10 @@ description = "Eureka-Clients für Python: CLI-Client und Web-UI zur Registrieru
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
-    "fastapi>=0.163.2",
-    "pydantic>=2.14.3",
+    "fastapi>=0.168.5",
+    "pydantic>=2.14.4",
     "requests>=2.34.2",
-    "uvicorn>=0.54.0",
+    "uvicorn>=0.58.0",
 ]
 
 [tool.pyright]
@@ -21,5 +21,5 @@ pythonpath = ["."]
 dev = [
     "pyright>=1.1.414",
     "pytest>=9.2.0",
-    "ruff>=0.17.5",
+    "ruff>=0.17.8",
 ]
